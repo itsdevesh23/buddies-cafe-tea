@@ -308,6 +308,14 @@ app.post('/api/create-order', zone1Limiter, validate(orderSchema), optionalAuth,
       return res.status(400).json({ error: 'Cart is empty' });
     }
 
+    // Basic Indian PIN sanity check before order creation
+    if (shippingInfo?.state !== 'International') {
+      const cleanPin = String(shippingInfo?.pinCode || '').trim();
+      if (!/^[1-9][0-9]{5}$/.test(cleanPin)) {
+        return res.status(400).json({ error: 'Invalid PIN code. Please enter a valid 6-digit Indian PIN code.' });
+      }
+    }
+
     // 1. Fetch real prices from Sanity
     let calculatedSubtotal = 0;
     for (const item of items) {
@@ -362,12 +370,7 @@ app.post('/api/create-order', zone1Limiter, validate(orderSchema), optionalAuth,
     } else if (shippingCost !== undefined && shippingCost !== null && shippingCost >= 0) {
       finalShippingCost = Number(shippingCost);
     } else {
-      const { data: settings } = await supabaseAdmin.from('site_settings').select('shipping_flat_rate').eq('id', 1).single();
-      if (settings && settings.shipping_flat_rate) {
-        finalShippingCost = settings.shipping_flat_rate;
-      } else {
-        finalShippingCost = 150;
-      }
+      finalShippingCost = await getDefaultFlatShippingRate();
     }
     
     finalTotal += finalShippingCost;
@@ -466,23 +469,97 @@ async function getShiprocketToken() {
 }
 // ----------------------------------------
 
+// Helper: verify whether an Indian PIN code exists via India Post API
+async function verifyIndianPinCode(pin) {
+  try {
+    const res = await fetch(`https://api.postalpincode.in/pincode/${pin}`, {
+      signal: AbortSignal.timeout(4000)
+    });
+    if (!res.ok) return { verified: null };
+    const data = await res.json();
+    const record = Array.isArray(data) ? data[0] : null;
+    if (!record) return { verified: null };
+    if (record.Status === 'Success' && Array.isArray(record.PostOffice) && record.PostOffice.length > 0) {
+      return {
+        verified: true,
+        district: record.PostOffice[0].District,
+        state: record.PostOffice[0].State
+      };
+    }
+    return { verified: false };
+  } catch (err) {
+    console.warn('India Post PIN check inconclusive:', err.message);
+    return { verified: null };
+  }
+}
+
+async function getDefaultFlatShippingRate() {
+  try {
+    const { data: settings } = await supabaseAdmin
+      .from('site_settings')
+      .select('shipping_flat_rate')
+      .eq('id', 1)
+      .single();
+    if (settings && settings.shipping_flat_rate) {
+      return Number(settings.shipping_flat_rate);
+    }
+  } catch {}
+  return 150;
+}
+
 // Shiprocket Shipping Rates Endpoint (Zone 2)
 app.post('/api/shipping-rates', zone2Limiter, async (req, res) => {
+  const { delivery_postcode, weight = 0.5, cod = 0, state = '' } = req.body;
+  const pickup_postcode = '643001'; // Defaulting to Ooty Nilgiris PIN code
+  const cleanPin = String(delivery_postcode || '').trim();
+
+  if (!cleanPin) {
+    return res.status(400).json({ success: false, invalidPin: true, message: 'Delivery PIN code is required.' });
+  }
+
+  if (state === 'International') {
+    const flatRate = await getDefaultFlatShippingRate();
+    return res.json({ success: true, rate: flatRate, international: true });
+  }
+
+  if (!/^[1-9][0-9]{5}$/.test(cleanPin)) {
+    return res.status(400).json({
+      success: false,
+      invalidPin: true,
+      message: 'Invalid PIN code. Please enter a valid 6-digit Indian PIN code.'
+    });
+  }
+
+  // 1. Confirm PIN exists in India
+  const pinCheck = await verifyIndianPinCode(cleanPin);
+  if (pinCheck.verified === false) {
+    return res.status(400).json({
+      success: false,
+      invalidPin: true,
+      message: 'This PIN code does not exist in India. Please check and enter a valid PIN code.'
+    });
+  }
+
   try {
-    const { delivery_postcode, weight = 0.5, cod = 0 } = req.body;
-    const pickup_postcode = '643001'; // Defaulting to Ooty Nilgiris PIN code
-
-    if (!delivery_postcode) {
-      return res.status(400).json({ error: 'Delivery postcode is required' });
-    }
-
     const token = await getShiprocketToken();
     if (!token) {
-      return res.status(500).json({ error: 'Failed to authenticate with Shiprocket' });
+      if (pinCheck.verified === true) {
+        const flatRate = await getDefaultFlatShippingRate();
+        return res.json({
+          success: true,
+          fallbackUsed: true,
+          rate: flatRate,
+          message: 'Live courier rates temporarily unavailable; standard shipping applied.'
+        });
+      }
+      return res.status(503).json({
+        success: false,
+        message: 'Unable to verify PIN code right now. Please try again in a moment.'
+      });
     }
 
     // Shiprocket Serviceability API URL
-    const apiUrl = `https://apiv2.shiprocket.in/v1/external/courier/serviceability/?pickup_postcode=${pickup_postcode}&delivery_postcode=${delivery_postcode}&weight=${weight}&cod=${cod}`;
+    const apiUrl = `https://apiv2.shiprocket.in/v1/external/courier/serviceability/?pickup_postcode=${pickup_postcode}&delivery_postcode=${cleanPin}&weight=${weight}&cod=${cod}`;
 
     const response = await fetch(apiUrl, {
       signal: AbortSignal.timeout(5000),
@@ -495,7 +572,7 @@ app.post('/api/shipping-rates', zone2Limiter, async (req, res) => {
 
     const data = await response.json();
 
-    if (data.status === 200 && data.data && data.data.available_courier_companies.length > 0) {
+    if (response.ok && data.status === 200 && data.data && data.data.available_courier_companies.length > 0) {
       // Find the cheapest courier (Prioritize AIR delivery)
       let couriers = data.data.available_courier_companies;
       
@@ -509,28 +586,61 @@ app.post('/api/shipping-rates', zone2Limiter, async (req, res) => {
         return (prev.rate < curr.rate) ? prev : curr;
       });
 
-      res.json({
+      return res.json({
         success: true,
         rate: cheapest.rate,
         courier_name: cheapest.courier_name,
-        estimated_delivery_days: cheapest.etd
-      });
-    } else {
-      // Fallback if no couriers available or invalid PIN
-      res.json({
-        success: false,
-        message: 'Delivery not available to this PIN code, or invalid PIN.',
-        fallback_rate: 150 // Standard fallback rate
+        estimated_delivery_days: cheapest.etd,
+        ...(pinCheck.verified ? { pinMeta: { district: pinCheck.district, state: pinCheck.state } } : {})
       });
     }
 
+    if (response.ok) {
+      // Shiprocket responded cleanly with 0 couriers or invalid PIN
+      if (pinCheck.verified !== true || /invalid pincode/i.test(data.message || '')) {
+        return res.status(400).json({
+          success: false,
+          invalidPin: true,
+          message: 'Invalid PIN code. Please enter a valid Indian PIN code.'
+        });
+      }
+      return res.status(400).json({
+        success: false,
+        unserviceable: true,
+        message: 'Sorry, courier delivery is not available to this PIN code right now. Please try another PIN code.'
+      });
+    }
+
+    // Shiprocket returned 5xx outage
+    if (pinCheck.verified === true) {
+      const flatRate = await getDefaultFlatShippingRate();
+      return res.json({
+        success: true,
+        fallbackUsed: true,
+        rate: flatRate,
+        message: 'Live courier rates temporarily unavailable; standard shipping applied.'
+      });
+    }
+    return res.status(503).json({
+      success: false,
+      message: 'Unable to verify PIN code right now. Please try again in a moment.'
+    });
+
   } catch (error) {
     console.error('Shiprocket Error:', error);
-    // Return a fallback shipping rate if the API fails so checkout doesn't break
-    res.json({
+    // Outage-only fallback if India Post already confirmed this is a real Indian PIN
+    if (pinCheck.verified === true) {
+      const flatRate = await getDefaultFlatShippingRate();
+      return res.json({
+        success: true,
+        fallbackUsed: true,
+        rate: flatRate,
+        message: 'Live courier rates temporarily unavailable; standard shipping applied.'
+      });
+    }
+    return res.status(503).json({
       success: false,
-      message: 'Failed to fetch live rates',
-      fallback_rate: 150
+      message: 'Unable to verify PIN code right now. Please try again in a moment.'
     });
   }
 });

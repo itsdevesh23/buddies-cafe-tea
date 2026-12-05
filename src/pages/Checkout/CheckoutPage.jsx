@@ -56,6 +56,7 @@ const CheckoutPage = () => {
   const [isProcessing, setIsProcessing] = useState(false);
   const [paymentError, setPaymentError] = useState(null);
   const [pinCode, setPinCode] = useState('');
+  const [pinError, setPinError] = useState('');
   const [shippingCost, setShippingCost] = useState(0);
   const [isCalculatingShipping, setIsCalculatingShipping] = useState(false);
   const [inputCode, setInputCode] = useState('');
@@ -95,10 +96,21 @@ const CheckoutPage = () => {
         toast.error('Please fill in all shipping details.');
         return;
       }
-      if (!pinCode || pinCode.length !== 6) {
-        toast.error('Please enter a valid 6-digit PIN Code.');
+      const trimmedPin = pinCode.trim();
+      if (stateLoc === 'International') {
+        if (!trimmedPin || trimmedPin.length < 3) {
+          const msg = 'Please enter a valid postal code.';
+          setPinError(msg);
+          toast.error(msg);
+          return;
+        }
+      } else if (!/^[1-9][0-9]{5}$/.test(trimmedPin)) {
+        const msg = 'Please enter a valid 6-digit Indian PIN Code.';
+        setPinError(msg);
+        toast.error(msg);
         return;
       }
+      setPinError('');
       setIsCalculatingShipping(true);
       try {
         const getWeightInKg = (name) => {
@@ -115,13 +127,24 @@ const CheckoutPage = () => {
         const res = await fetch((import.meta.env.VITE_API_URL || 'http://localhost:5000') + '/api/shipping-rates', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ delivery_postcode: pinCode, weight: finalWeight })
+          body: JSON.stringify({ delivery_postcode: trimmedPin, weight: finalWeight, state: stateLoc })
         });
         const data = await res.json();
-        setShippingCost(data.rate || data.fallback_rate || fallbackShipping);
+        if (!res.ok || !data.success) {
+          const msg = data.message || data.error || 'Delivery is not available to this PIN code.';
+          setPinError(msg);
+          toast.error(msg);
+          setIsCalculatingShipping(false);
+          return;
+        }
+        setShippingCost(Number(data.rate ?? fallbackShipping));
       } catch (err) {
         console.error('Shipping calc error:', err);
-        setShippingCost(fallbackShipping); // Fallback
+        const msg = 'Could not verify PIN code right now. Please try again.';
+        setPinError(msg);
+        toast.error(msg);
+        setIsCalculatingShipping(false);
+        return;
       }
       setIsCalculatingShipping(false);
     }
@@ -408,7 +431,7 @@ const CheckoutPage = () => {
                     </div>
                     <div className="form-group">
                       <label>State</label>
-                      <select value={stateLoc} onChange={e => setStateLoc(e.target.value)}>
+                      <select value={stateLoc} onChange={e => { setStateLoc(e.target.value); setPinError(''); }}>
                         <option value="" disabled>Select State</option>
                         <option value="Andhra Pradesh">Andhra Pradesh</option>
                         <option value="Arunachal Pradesh">Arunachal Pradesh</option>
@@ -457,11 +480,22 @@ const CheckoutPage = () => {
                       <label>PIN Code</label>
                       <input 
                         type="text" 
-                        placeholder="PIN Code" 
+                        placeholder={stateLoc === 'International' ? 'Postal Code' : '6-digit PIN Code'}
                         value={pinCode}
-                        onChange={(e) => setPinCode(e.target.value)}
-                        maxLength="6"
+                        onChange={(e) => {
+                          const val = stateLoc === 'International'
+                            ? e.target.value
+                            : e.target.value.replace(/\D/g, '');
+                          setPinCode(val);
+                          if (pinError) setPinError('');
+                        }}
+                        maxLength={stateLoc === 'International' ? 12 : 6}
                       />
+                      {pinError && (
+                        <p style={{ color: '#ef4444', fontSize: '0.82rem', marginTop: '0.35rem' }}>
+                          {pinError}
+                        </p>
+                      )}
                     </div>
                   </div>
                   <div className="form-actions space-between">

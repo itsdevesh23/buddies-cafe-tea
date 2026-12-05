@@ -117,13 +117,15 @@ export function CartProvider({ children }) {
 
   const applyCoupon = useCallback(async (code) => {
     setCouponError('');
-    if (!code) return;
+    const normalizedCode = code?.trim().toUpperCase();
+    if (!normalizedCode) return;
 
     try {
       const { data, error } = await supabase
         .from('coupons')
         .select('*')
-        .eq('code', code.toUpperCase())
+        .eq('code', normalizedCode)
+        .is('deleted_at', null)
         .single();
 
       if (error || !data) {

@@ -329,31 +329,36 @@ app.post('/api/create-order', zone1Limiter, validate(orderSchema), optionalAuth,
     }
 
     let discount = 0;
+    let isFreeShippingCoupon = false;
     // 2. Validate Coupon
     if (couponCode) {
+      const normalizedCode = couponCode.trim().toUpperCase();
       const { data: couponData } = await supabaseAdmin
         .from('coupons')
         .select('*')
-        .eq('code', couponCode.toUpperCase())
+        .eq('code', normalizedCode)
         .is('deleted_at', null)
         .eq('is_active', true)
         .single();
       
-      if (couponData && calculatedSubtotal >= (couponData.min_cart_value || 0)) {
-        if (couponData.type === 'percentage') {
-          discount = (calculatedSubtotal * couponData.discount_percent) / 100;
-        } else if (couponData.type === 'fixed') {
-          discount = couponData.discount_percent; // Treating discount_percent as fixed amount if type is fixed
+      const withinUsageLimit = !couponData?.usage_limit || (couponData.times_used || 0) < couponData.usage_limit;
+      if (couponData && withinUsageLimit && calculatedSubtotal >= (couponData.min_cart_value || 0)) {
+        if (couponData.type === 'percentage' || !couponData.type) {
+          discount = Math.floor((calculatedSubtotal * couponData.discount_percent) / 100);
+        } else if (couponData.type === 'flat_discount' || couponData.type === 'fixed') {
+          discount = Math.min(calculatedSubtotal, couponData.discount_percent);
+        } else if (couponData.type === 'free_shipping') {
+          isFreeShippingCoupon = true;
         }
       }
     }
 
     // 3. Add Shipping
-    let finalTotal = calculatedSubtotal - discount;
+    let finalTotal = Math.max(0, calculatedSubtotal - discount);
     let finalShippingCost = 0;
 
-    if (finalTotal >= 15000) {
-      finalShippingCost = 0; // Free shipping over 15000
+    if (isFreeShippingCoupon || finalTotal >= 15000) {
+      finalShippingCost = 0; // Free shipping via promo code or over 15000
     } else if (shippingCost !== undefined && shippingCost !== null && shippingCost >= 0) {
       finalShippingCost = Number(shippingCost);
     } else {
@@ -600,7 +605,8 @@ app.post('/api/place-order', zone1Limiter, async (req, res) => {
       const { data: couponData } = await supabaseAdmin
         .from('coupons')
         .select('id, times_used, usage_limit')
-        .eq('code', couponCode)
+        .eq('code', couponCode.trim().toUpperCase())
+        .is('deleted_at', null)
         .single();
         
       if (couponData) {
@@ -754,7 +760,8 @@ app.post('/api/place-cod-order', zone1Limiter, optionalAuth, async (req, res) =>
       const { data: couponData } = await supabaseAdmin
         .from('coupons')
         .select('id, times_used, usage_limit')
-        .eq('code', couponCode)
+        .eq('code', couponCode.trim().toUpperCase())
+        .is('deleted_at', null)
         .single();
         
       if (couponData) {

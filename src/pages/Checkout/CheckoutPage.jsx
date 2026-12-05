@@ -165,7 +165,7 @@ const CheckoutPage = () => {
             shippingInfo, 
             userId: user ? user.id : null,
             paymentMethod: 'cod',
-            shippingCost: shippingCost
+            shippingCost: effectiveShipping
           })
         });
 
@@ -236,7 +236,7 @@ const CheckoutPage = () => {
           shippingInfo, 
           userId: user ? user.id : null,
           paymentMethod: 'online',
-          shippingCost: shippingCost
+          shippingCost: effectiveShipping
         })
       });
 

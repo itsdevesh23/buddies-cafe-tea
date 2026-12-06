@@ -64,6 +64,52 @@ export const orderSchema = z.object({
   }).passthrough()
 });
 
+export const placeOrderSchema = z.object({
+  body: z.object({
+    razorpay_order_id: z.string().min(1, "Razorpay order ID is required").max(100),
+    razorpay_payment_id: z.string().min(1, "Razorpay payment ID is required").max(100),
+    razorpay_signature: z.string().min(1, "Razorpay signature is required").max(200),
+    couponCode: z.string().max(50).optional().nullable().or(z.literal(""))
+  }).passthrough()
+});
+
+export const placeCodOrderSchema = z.object({
+  body: z.object({
+    orderId: z.string().uuid("Invalid order ID format"),
+    couponCode: z.string().max(50).optional().nullable().or(z.literal(""))
+  }).passthrough()
+});
+
+export const shippingRatesSchema = z.object({
+  body: z.object({
+    delivery_postcode: z.union([z.string(), z.number()])
+      .transform(v => String(v).trim())
+      .refine(v => v.length >= 1 && v.length <= 20, "Delivery postcode is required"),
+    weight: z.coerce.number().min(0.01).max(500).optional(),
+    cod: z.coerce.number().int().min(0).max(1).optional(),
+    state: z.string().max(100).optional().nullable().or(z.literal(""))
+  }).passthrough()
+});
+
+export const createCouponSchema = z.object({
+  body: z.object({
+    code: z.string().trim().min(1, "Promo code is required").max(50),
+    discount_percent: z.coerce.number().min(0).max(100000),
+    type: z.enum(['percentage', 'flat_discount', 'fixed', 'free_shipping']).optional(),
+    min_cart_value: z.coerce.number().min(0).max(1000000).optional().nullable(),
+    usage_limit: z.coerce.number().int().min(1).max(1000000).optional().nullable().or(z.literal(""))
+  }).passthrough()
+});
+
+export const supportTicketSchema = z.object({
+  body: z.object({
+    orderId: z.string().uuid("Invalid order ID format"),
+    issueType: z.string().trim().min(1, "Issue type is required").max(100),
+    message: z.string().trim().min(1, "Message is required").max(3000),
+    imageUrl: z.string().max(1000).optional().nullable().or(z.literal(""))
+  }).passthrough()
+});
+
 // ------------------------------------------------------------------
 // Validation Middleware
 // ------------------------------------------------------------------

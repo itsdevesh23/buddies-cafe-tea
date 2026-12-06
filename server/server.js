@@ -12,8 +12,8 @@ import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import * as Sentry from '@sentry/node';
 import { nodeProfilingIntegration } from '@sentry/profiling-node';
-import { generateCustomerReceipt, generateAdminAlert, generateBookingAlert, generateBookingConfirmedEmail, generateBookingCancelledEmail, generateOrderCancellationEmail } from './emailTemplates.js';
-import { validate, registerSchema, contactSchema, bookingSchema, orderSchema } from './middleware/validate.js';
+import { generateCustomerReceipt, generateAdminAlert, generateBookingAlert, generateBookingConfirmedEmail, generateBookingCancelledEmail, generateOrderCancellationEmail, escapeHtml } from './emailTemplates.js';
+import { validate, registerSchema, contactSchema, bookingSchema, orderSchema, placeOrderSchema, placeCodOrderSchema, shippingRatesSchema, createCouponSchema, supportTicketSchema } from './middleware/validate.js';
 
 // Load .env.local from the parent directory
 const __filename = fileURLToPath(import.meta.url);
@@ -508,7 +508,7 @@ async function getDefaultFlatShippingRate() {
 }
 
 // Shiprocket Shipping Rates Endpoint (Zone 2)
-app.post('/api/shipping-rates', zone2Limiter, async (req, res) => {
+app.post('/api/shipping-rates', zone2Limiter, validate(shippingRatesSchema), async (req, res) => {
   const { delivery_postcode, weight = 0.5, cod = 0, state = '' } = req.body;
   const pickup_postcode = '643001'; // Defaulting to Ooty Nilgiris PIN code
   const cleanPin = String(delivery_postcode || '').trim();
@@ -694,45 +694,47 @@ const generateShiprocketPayload = (orderData) => {
   };
 };
 
+async function incrementCouponUsage(couponCode) {
+  if (!couponCode) return;
+  const { data: couponData } = await supabaseAdmin
+    .from('coupons')
+    .select('id, times_used, usage_limit')
+    .eq('code', couponCode.trim().toUpperCase())
+    .is('deleted_at', null)
+    .single();
+
+  if (couponData) {
+    const newUses = (couponData.times_used || 0) + 1;
+    const updates = { times_used: newUses };
+
+    // Auto-disable if limit is reached
+    if (couponData.usage_limit && newUses >= couponData.usage_limit) {
+      updates.is_active = false;
+    }
+
+    await supabaseAdmin.from('coupons').update(updates).eq('id', couponData.id);
+  }
+}
+
 // Final Order Processing Endpoint (Zone 1)
-app.post('/api/place-order', zone1Limiter, async (req, res) => {
+app.post('/api/place-order', zone1Limiter, validate(placeOrderSchema), async (req, res) => {
   try {
     const { razorpay_order_id, razorpay_payment_id, razorpay_signature, couponCode } = req.body;
 
-    // 1. VERIFY RAZORPAY SIGNATURE
+    // 1. VERIFY RAZORPAY SIGNATURE (Constant-time comparison)
     const bodyText = razorpay_order_id + "|" + razorpay_payment_id;
     const expectedSignature = crypto
       .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
       .update(bodyText.toString())
       .digest("hex");
 
-    if (expectedSignature !== razorpay_signature) {
+    const sigBuf = Buffer.from(razorpay_signature, 'utf8');
+    const expBuf = Buffer.from(expectedSignature, 'utf8');
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
       return res.status(400).json({ error: 'Invalid Payment Signature' });
     }
 
-    // 1.5 INCREMENT COUPON USAGE IF APPLIED
-    if (couponCode) {
-      const { data: couponData } = await supabaseAdmin
-        .from('coupons')
-        .select('id, times_used, usage_limit')
-        .eq('code', couponCode.trim().toUpperCase())
-        .is('deleted_at', null)
-        .single();
-        
-      if (couponData) {
-        const newUses = (couponData.times_used || 0) + 1;
-        const updates = { times_used: newUses };
-        
-        // Auto-disable if limit is reached
-        if (couponData.usage_limit && newUses >= couponData.usage_limit) {
-          updates.is_active = false;
-        }
-
-        await supabaseAdmin.from('coupons').update(updates).eq('id', couponData.id);
-      }
-    }
-
-    // 2. FETCH PENDING ORDER AND UPDATE IT TO PAID
+    // 2. FETCH PENDING ORDER & ENFORCE IDEMPOTENCY BEFORE MUTATING STATE
     const { data: pendingOrder, error: fetchError } = await supabaseAdmin
       .from('orders')
       .select('*')
@@ -742,6 +744,13 @@ app.post('/api/place-order', zone1Limiter, async (req, res) => {
     if (fetchError || !pendingOrder) {
       return res.status(400).json({ error: 'Order not found in database.' });
     }
+
+    if (pendingOrder.payment_status === 'paid' || pendingOrder.status === 'Processing') {
+      return res.json({ success: true, message: 'Order already processed', id: pendingOrder.id });
+    }
+
+    // 2.2 INCREMENT COUPON USAGE IF APPLIED
+    await incrementCouponUsage(couponCode);
 
     const { error: updateError } = await supabaseAdmin
       .from('orders')
@@ -861,33 +870,11 @@ app.get('/api/order/:id', zone1Limiter, optionalAuth, async (req, res) => {
 });
 
 // Final Order Processing Endpoint (Cash On Delivery)
-app.post('/api/place-cod-order', zone1Limiter, optionalAuth, async (req, res) => {
+app.post('/api/place-cod-order', zone1Limiter, validate(placeCodOrderSchema), optionalAuth, async (req, res) => {
   try {
     const { orderId, couponCode } = req.body;
 
-    // 1. INCREMENT COUPON USAGE IF APPLIED
-    if (couponCode) {
-      const { data: couponData } = await supabaseAdmin
-        .from('coupons')
-        .select('id, times_used, usage_limit')
-        .eq('code', couponCode.trim().toUpperCase())
-        .is('deleted_at', null)
-        .single();
-        
-      if (couponData) {
-        const newUses = (couponData.times_used || 0) + 1;
-        const updates = { times_used: newUses };
-        
-        // Auto-disable if limit is reached
-        if (couponData.usage_limit && newUses >= couponData.usage_limit) {
-          updates.is_active = false;
-        }
-
-        await supabaseAdmin.from('coupons').update(updates).eq('id', couponData.id);
-      }
-    }
-
-    // 2. FETCH PENDING ORDER AND UPDATE IT TO PROCESSING
+    // 1. FETCH PENDING ORDER, CHECK OWNERSHIP & ENFORCE IDEMPOTENCY
     const { data: pendingOrder, error: fetchError } = await supabaseAdmin
       .from('orders')
       .select('*')
@@ -902,6 +889,13 @@ app.post('/api/place-cod-order', zone1Limiter, optionalAuth, async (req, res) =>
     if (pendingOrder.user_id && (!req.user || req.user.id !== pendingOrder.user_id)) {
       return res.status(403).json({ error: 'Forbidden: You do not own this order' });
     }
+
+    if (pendingOrder.status !== 'Pending Payment') {
+      return res.json({ success: true, message: 'COD Order already processed', id: pendingOrder.id, shiprocket: null });
+    }
+
+    // 2. INCREMENT COUPON USAGE IF APPLIED
+    await incrementCouponUsage(couponCode);
 
     const { error: updateError } = await supabaseAdmin
       .from('orders')
@@ -1054,7 +1048,7 @@ app.post('/api/update-product', zone1Limiter, requireAdmin, async (req, res) => 
 
 // --- SECURE COUPON MANAGEMENT (Requires Service Role Key) ---
 
-app.post('/api/create-coupon', zone1Limiter, requireAdmin, async (req, res) => {
+app.post('/api/create-coupon', zone1Limiter, requireAdmin, validate(createCouponSchema), async (req, res) => {
   try {
     const { code, discount_percent, type = 'percentage', min_cart_value = 0, usage_limit = null } = req.body;
     if (!code || discount_percent === undefined) return res.status(400).json({ error: 'Missing code or discount' });
@@ -1234,11 +1228,11 @@ app.post('/api/submit-contact', contactFormLimiter, validate(contactSchema), asy
       html: `
         <div style="font-family: Arial, sans-serif; color: #333;">
           <h2>New Message from the Website ☕</h2>
-          <p><strong>Name:</strong> ${name}</p>
-          <p><strong>Email:</strong> ${email}</p>
-          <p><strong>Subject:</strong> ${subject}</p>
+          <p><strong>Name:</strong> ${escapeHtml(name)}</p>
+          <p><strong>Email:</strong> ${escapeHtml(email)}</p>
+          <p><strong>Subject:</strong> ${escapeHtml(subject)}</p>
           <hr/>
-          <p style="white-space: pre-wrap;">${message}</p>
+          <p style="white-space: pre-wrap;">${escapeHtml(message)}</p>
         </div>
       `
     });
@@ -1380,7 +1374,7 @@ app.post('/api/auth/register', authLimiter, validate(registerSchema), async (req
         html: `
           <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff; color: #1e293b;">
             <h2 style="color: #2e4a3b; margin-top: 0;">Welcome to Buddies Cafe & Danjo Teas! 🌿</h2>
-            <p>Hi ${name},</p>
+            <p>Hi ${escapeHtml(name)},</p>
             <p>Your account is all set! You are now ready to explore our handpicked Nilgiris teas, artisanal kombucha, and exclusive reserve tastings.</p>
             <div style="text-align: center; margin: 28px 0;">
               <a href="https://danjoteas.com/shop" style="display: inline-block; padding: 14px 28px; background-color: #2e4a3b; color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: bold; font-size: 15px;">
@@ -1550,15 +1544,40 @@ app.post('/api/update-booking-status', zone1Limiter, requireAdmin, async (req, r
 // ==========================================
 // POST /api/support-tickets - Submit a complaint
 // ==========================================
-app.post('/api/support-tickets', ticketLimiter, requireAuth, async (req, res) => {
+app.post('/api/support-tickets', ticketLimiter, requireAuth, validate(supportTicketSchema), async (req, res) => {
   try {
     const { orderId, issueType, message, imageUrl } = req.body;
     
     // BOLA FIX: Never trust userId from client
     const userId = req.user.id;
 
-    if (!orderId || !issueType || !message) {
-      return res.status(400).json({ error: 'Missing required fields' });
+    // Verify order exists and belongs to the authenticated customer
+    const { data: orderRow, error: orderErr } = await supabaseAdmin
+      .from('orders')
+      .select('id, user_id')
+      .eq('id', orderId)
+      .single();
+
+    if (orderErr || !orderRow || orderRow.user_id !== userId) {
+      return res.status(403).json({ error: 'Forbidden: You can only report issues on your own orders' });
+    }
+
+    // Validate optional imageUrl belongs to our Supabase support_images bucket
+    let safeImageUrl = null;
+    if (imageUrl) {
+      try {
+        const parsedImg = new URL(imageUrl);
+        const supabaseOrigin = new URL(process.env.VITE_SUPABASE_URL).origin;
+        if (
+          parsedImg.origin !== supabaseOrigin ||
+          !parsedImg.pathname.startsWith('/storage/v1/object/public/support_images/')
+        ) {
+          return res.status(400).json({ error: 'Invalid attachment URL' });
+        }
+        safeImageUrl = parsedImg.toString();
+      } catch {
+        return res.status(400).json({ error: 'Invalid attachment URL' });
+      }
     }
 
     const { data, error } = await supabaseAdmin
@@ -1569,7 +1588,7 @@ app.post('/api/support-tickets', ticketLimiter, requireAuth, async (req, res) =>
           user_id: userId,
           issue_type: issueType,
           message: message,
-          image_url: imageUrl || null
+          image_url: safeImageUrl
         }
       ])
       .select();
